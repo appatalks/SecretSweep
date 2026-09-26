@@ -1,0 +1,12 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "Launch SecretSweep GUI",
+			"type": "shell",
+			"command": "./.venv/bin/secretsweep-gui",
+			"isBackground": true,
+			"problemMatcher": []
+		}
+	]
+}
