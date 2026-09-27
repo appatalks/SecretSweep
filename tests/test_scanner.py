@@ -134,13 +134,15 @@ class ScannerTests(unittest.TestCase):
             path = Path(temporary) / "settings.env"
             path.write_text(
                 f"PASSWORD_HASH={checksum}\n"
+                f"PASSWORD_HASH = {checksum}\n"
+                f'PASSWORD_HASH = "{checksum}"\n'
+                f"secret_digest: {checksum}\n"
                 "PASSWORD=ActualCredential12345\n",
                 encoding="utf-8",
             )
             findings = SecretScanner().scan(ScanOptions(paths=(path,), workers=1)).findings
 
-        self.assertFalse(any(finding.line_number == 1 for finding in findings))
-        self.assertTrue(any(finding.line_number == 2 for finding in findings))
+        self.assertEqual([finding.line_number for finding in findings], [5])
 
     def test_compound_credential_keys_keep_short_value_spans(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
