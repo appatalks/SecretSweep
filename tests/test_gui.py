@@ -70,7 +70,7 @@ class GuiTests(unittest.TestCase):
         self.assertEqual([window.tabs.tabText(index) for index in range(4)], [
             "Scan", "Summary Review", "Settings", "About",
         ])
-        self.assertEqual(window.about_version.text(), "Version 0.0.1")
+        self.assertEqual(window.about_version.text(), "Version 0.0.2")
         window.tabs.setCurrentIndex(2)
         window.path_input.setText("/temporary/private-target")
         window.recursive_check.setChecked(False)
@@ -97,20 +97,26 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(restored.read_choice.currentData(), 2)
         restored.close()
 
+    def test_confidence_filter_explains_pattern_evidence(self) -> None:
+        window = SecretSweepWindow()
+        self.assertIn("not credential validity", window.minimum_confidence.toolTip())
+        self.assertIn("pattern", window.detail_confidence.toolTip().casefold())
+        window.close()
+
     def test_about_update_requires_confirmed_published_release(self) -> None:
         window = SecretSweepWindow()
         window.show()
         reply = Mock()
         reply.error.return_value = QNetworkReply.NetworkError.NoError
         reply.attribute.return_value = 200
-        reply.readAll.return_value = b'{"tag_name":"v0.0.2"}'
+        reply.readAll.return_value = b'{"tag_name":"v0.0.3"}'
         window._update_reply = reply
         with patch("secretsweep.gui.QMessageBox.question", return_value=QMessageBox.StandardButton.No) as confirm:
             with patch.object(window, "_install_update") as install:
                 window._release_checked(reply)
         confirm.assert_called_once()
         install.assert_not_called()
-        self.assertEqual(window.update_status.text(), "Version 0.0.2 is available.")
+        self.assertEqual(window.update_status.text(), "Version 0.0.3 is available.")
         self.assertTrue(window.update_button.isEnabled())
 
         reply.attribute.return_value = 404
@@ -125,7 +131,7 @@ class GuiTests(unittest.TestCase):
         process = Mock()
         process.state.return_value = QProcess.ProcessState.Running
         window._update_process = process
-        window._install_update("v0.0.2")
+        window._install_update("v0.0.3")
         process.setProgram.assert_called_once_with(sys.executable)
         self.assertEqual(process.setArguments.call_args.args[0][0:4], ["-m", "pip", "install", "--upgrade"])
         process.start.assert_called_once_with()
@@ -730,6 +736,66 @@ class GuiTests(unittest.TestCase):
                 dialog_exec.assert_not_called()
             self.assertIn("FirstSecret123", first.read_text())
             self.assertFalse(Path(f"{first}.secretsweep.bak").exists())
+            window.close()
+
+    def test_masking_status_and_bulk_refusal_explain_unsupported_format(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            supported = root / "one.env"
+            unsupported = root / "two.unknown"
+            for path in (supported, unsupported):
+                path.write_text("PASSWORD=SyntheticCredential12345\n", encoding="utf-8")
+            window = SecretSweepWindow()
+            window.path_input.setText(str(root))
+            window._start_scan()
+            worker = window._worker
+            self.assertIsNotNone(worker)
+            self.assertTrue(worker.wait(5000))
+            self.application.processEvents()
+            unsupported_key = next(
+                key for key, group in window._file_groups.items()
+                if group[0].file_path == str(unsupported)
+            )
+            window.findings_table.selectRow(window._visible_row_by_key[unsupported_key])
+            self.application.processEvents()
+            self.assertIn("format", window.detail_mask_status.text())
+            self.assertFalse(window.remediate_button.isEnabled())
+
+            window._check_visible_files()
+            with patch("secretsweep.gui.QMessageBox.warning") as warning, patch.object(QMessageBox, "exec") as preview:
+                window._mask_selected()
+                self.assertIn("1 of 2", warning.call_args.args[2])
+                preview.assert_not_called()
+            self.assertIn("SyntheticCredential12345", unsupported.read_text(encoding="utf-8"))
+            self.assertIn("SyntheticCredential12345", supported.read_text(encoding="utf-8"))
+            window.close()
+
+    def test_bulk_preview_warns_about_selected_hits_hidden_by_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "settings.env"
+            path.write_text(
+                "PASSWORD=FirstSyntheticValue123\n"
+                "Authorization: Bearer SecondSyntheticValue456\n",
+                encoding="utf-8",
+            )
+            window = SecretSweepWindow()
+            window.path_input.setText(str(path))
+            window._start_scan()
+            worker = window._worker
+            self.assertIsNotNone(worker)
+            self.assertTrue(worker.wait(5000))
+            self.application.processEvents()
+            window.confidence_filter.setCurrentText("High")
+            window._check_visible_files()
+
+            def inspect_preview(dialog):
+                self.assertIn("1 selected finding hidden by current filters", dialog.informativeText())
+                self.assertIn("2 findings in 1 files", dialog.text())
+                return 0
+
+            with patch.object(QMessageBox, "exec", inspect_preview):
+                window._mask_selected()
+            self.assertIn("FirstSyntheticValue123", path.read_text(encoding="utf-8"))
             window.close()
 
     def test_one_hit_can_be_checked_without_masking_others_in_same_file(self) -> None:

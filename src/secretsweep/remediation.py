@@ -150,6 +150,15 @@ def _is_supported_path(path: Path) -> bool:
     return path.name.casefold() in SUPPORTED_FILENAMES or path.suffix.casefold() in SUPPORTED_SUFFIXES or path.name.casefold().startswith(".env")
 
 
+def masking_unavailable_reason(finding: Finding) -> str | None:
+    if not finding.remediable:
+        return "This finding is not safe for automatic masking."
+    path = Path(finding.file_path)
+    if not _is_supported_path(path) and (path.suffix or finding.secret_type != "Private key"):
+        return "This file format is not enabled for safe inline masking."
+    return None
+
+
 def _is_supported_finding(path: Path, finding: Finding, document: TextDocument) -> bool:
     if _is_supported_path(path):
         return True
@@ -252,8 +261,9 @@ def read_verified_value(finding: Finding, scanner: SecretScanner) -> str:
 
 
 def _prepare(finding: Finding, scanner: SecretScanner) -> _PreparedChange:
-    if not finding.remediable:
-        raise RemediationError("This finding is not safe for automatic masking.")
+    reason = masking_unavailable_reason(finding)
+    if reason is not None:
+        raise RemediationError(reason)
     path = Path(finding.file_path)
     data, metadata, document = _verified_target(finding, scanner)
     if not _is_supported_finding(path, finding, document):

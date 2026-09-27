@@ -197,6 +197,8 @@ class SecretScanner:
                 summary.cancelled = True
                 return
             summary.files_scanned += 1
+            previous_start = 0
+            current_line = 1
             for detection in detections:
                 if control.cancelled:
                     summary.cancelled = True
@@ -208,10 +210,12 @@ class SecretScanner:
                 if not normalized:
                     continue
                 token = self._fingerprint(normalized.encode("utf-8"))
-                line_number = job.document.text.count("\n", 0, detection.start) + 1
+                line_number = current_line + job.document.text.count("\n", previous_start, detection.start)
+                previous_start = detection.start
+                current_line = line_number
                 line_start = job.document.text.rfind("\n", 0, detection.start) + 1
                 start_column = detection.start - line_start + 1
-                end_line_number = job.document.text.count("\n", 0, detection.end) + 1
+                end_line_number = line_number + job.document.text.count("\n", detection.start, detection.end)
                 if end_line_number == line_number:
                     end_column = max(start_column, detection.end - line_start)
                     location = f"line {line_number}, columns {start_column}-{end_column}"

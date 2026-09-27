@@ -23,7 +23,7 @@ Detector analysis uses separate worker processes when at least two files are eli
 
 ## Findings and reports
 
-Detectors cover known token formats, credential-field assignments, bearer tokens, database URLs, private-key markers, and entropy/context signals. Context-free high-entropy findings require at least 32 characters and higher entropy; checksum and digest fields and bare hex hashes are excluded from that generic fallback. Known token formats and contextual credentials are still scanned. Confidence is a heuristic, not proof. Use `--confidence medium` or the GUI's minimum-confidence setting to reduce low-confidence noise; higher thresholds can also hide real findings.
+Detectors cover known token formats, credential-field assignments, bearer tokens, database URLs, private-key markers, and entropy/context signals. Context-free high-entropy findings require at least 32 characters and higher entropy; checksum and digest fields, including credential-named hash fields, are excluded from that generic fallback. Compound names such as `API_TOKEN` are matched as assignments without including the field name in the maskable span. Confidence ranks pattern evidence, not credential validity: AWS access key IDs alone and bearer-like values without an Authorization header are Medium; example-style bearer values and placeholder-like database URL passwords are Low; incomplete or mismatched private-key markers are Medium and cannot be masked automatically. Use `--confidence medium` or the GUI's minimum-confidence setting to reduce low-confidence noise; higher thresholds can also hide real findings.
 
 Reports include detector-specific masked previews, scan-scoped HMAC fingerprints, and counts of files sharing a fingerprint in that scan. Longer values show a few characters at each end; context-free entropy findings show a short prefix. Values between 8 and 15 characters show at most two leading characters; shorter values and private-key blocks remain fully hidden. Treat even partially masked reports as sensitive. Fingerprints can group matching values within a scan but are not stable between scans. Full secret plaintext is not stored in findings, normal logs, or exports.
 
@@ -63,7 +63,7 @@ The selected hit's full value appears by default in a separate read-only field a
 
 Check file rows on **Scan** (or use **Select visible**), then choose **Mask selected...**. With the findings table focused, Space checks or unchecks the highlighted file row. A checked file includes every hit in it, even when the table is filtered. To include just one hit, select it in Finding details and check **Include this hit in bulk mask**; partially selected files show a partial checkbox.
 
-Review the masked before/after list and file/hit totals. Applying requires confirmation and, for multiple files, an additional confirmation. The operation preflights all selected findings and files and refuses stale, overlapping, unsafe, or unsupported targets before writing. The GUI never creates backups and cannot undo a confirmed mask. Each file is replaced atomically, but multiple files are **not** one atomic transaction: if a later file fails, earlier ones may already have changed. After success, the GUI rechecks only the edited files in the background and updates their findings; other files stay actionable. If a recheck fails, stale findings from edited files are removed. Existing backups from earlier runs are not deleted automatically.
+Review the masked before/after list and file/hit totals. The selected-hit details explain static masking restrictions; bulk masking reports blocked counts before preview and warns if selected hits are hidden by current filters. Applying requires confirmation and, for multiple files, an additional confirmation. The operation preflights all selected findings and files and refuses stale, overlapping, unsafe, or unsupported targets before writing. The GUI never creates backups and cannot undo a confirmed mask. Each file is replaced atomically, but multiple files are **not** one atomic transaction: if a later file fails, earlier ones may already have changed. After success, the GUI rechecks only the edited files in the background and updates their findings; other files stay actionable. If a recheck fails, stale findings from edited files are removed. Existing backups from earlier runs are not deleted automatically.
 
 ## Format limits
 
@@ -71,7 +71,7 @@ Remediation replaces only selected values in a curated set of text formats, incl
 
 ## Releasing
 
-The initial release version is `0.0.1` in package metadata, the CLI, the About tab, and JSON exports. After committing the release contents, publish a GitHub release tagged `v0.0.1` from that commit to make it discoverable by the update check. Changing the version locally does not publish a release or modify an existing installation.
+The current source version is `0.0.2` in package metadata, the CLI, the About tab, and JSON exports. After merging the release contents, publish a GitHub release tagged `v0.0.2` from that commit to make it discoverable by the update check. Pushing a branch or changing the version locally does not publish a release or modify an existing installation.
 
 ## Tests and benchmarks
 

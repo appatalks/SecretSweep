@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import os
 import stat
 import tempfile
@@ -14,6 +16,7 @@ from secretsweep.remediation import (
     UNQUOTED_REDACTION,
     apply_remediation,
     apply_bulk_remediation,
+    masking_unavailable_reason,
     preview_bulk_remediation,
     preview_remediation,
     read_verified_value,
@@ -45,6 +48,20 @@ class RemediationTests(unittest.TestCase):
             self.assertFalse(result.changed)
             self.assertEqual(path.read_bytes(), original)
             self.assertFalse(Path(f"{path}.secretsweep.bak").exists())
+
+    def test_generic_entropy_mask_preserves_assignment_name(self) -> None:
+        value = base64.urlsafe_b64encode(hashlib.sha256(b"synthetic credential").digest()).decode().rstrip("=")
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "settings.env"
+            path.write_text(f"SERVICE_CREDENTIAL_BLOB={value}\n", encoding="utf-8")
+            scanner, finding = self._scan_file(path)
+            self.assertEqual(finding.detector, "high-entropy")
+            self.assertEqual(finding.start_offset, len("SERVICE_CREDENTIAL_BLOB="))
+
+            preview_remediation(finding, scanner)
+            apply_remediation(finding, scanner, dry_run=False, confirmed=True)
+
+            self.assertEqual(path.read_text(encoding="utf-8"), "SERVICE_CREDENTIAL_BLOB=REDACTED_BY_SECRETSWEEP\n")
 
     def test_modification_requires_confirmation_and_opt_in_backup(self) -> None:
         original = b'DATABASE_PASSWORD="SuperSecretPassword123"\n'
@@ -103,6 +120,24 @@ class RemediationTests(unittest.TestCase):
             unsupported_scanner, unsupported_finding = self._scan_file(unsupported_path)
             with self.assertRaisesRegex(RemediationError, "format"):
                 preview_remediation(unsupported_finding, unsupported_scanner)
+
+    def test_masking_reason_explains_static_file_and_finding_limits(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            enabled = root / "settings.env"
+            unknown = root / "settings.unknown"
+            incomplete = root / "key.txt"
+            for path in (enabled, unknown):
+                path.write_text("PASSWORD=SyntheticValue123456\n", encoding="utf-8")
+            incomplete.write_text("-----BEGIN PRIVATE KEY-----\n", encoding="utf-8")
+
+            _, enabled_finding = self._scan_file(enabled)
+            _, unknown_finding = self._scan_file(unknown)
+            _, incomplete_finding = self._scan_file(incomplete)
+
+        self.assertIsNone(masking_unavailable_reason(enabled_finding))
+        self.assertIn("format", masking_unavailable_reason(unknown_finding))
+        self.assertIn("not safe", masking_unavailable_reason(incomplete_finding))
 
     def test_common_text_formats_can_be_masked(self) -> None:
         cases = {

@@ -128,6 +128,126 @@ class ScannerTests(unittest.TestCase):
 
         self.assertFalse(any(finding.confidence == Confidence.MEDIUM for finding in summary.findings))
 
+    def test_generic_entropy_does_not_mask_hash_assignment_name(self) -> None:
+        checksum = hashlib.sha256(b"public fixture").hexdigest()
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "settings.env"
+            path.write_text(
+                f"PASSWORD_HASH={checksum}\n"
+                f"PASSWORD_HASH = {checksum}\n"
+                f'PASSWORD_HASH = "{checksum}"\n'
+                f"secret_digest: {checksum}\n"
+                "PASSWORD=ActualCredential12345\n",
+                encoding="utf-8",
+            )
+            findings = SecretScanner().scan(ScanOptions(paths=(path,), workers=1)).findings
+
+        self.assertEqual([finding.line_number for finding in findings], [5])
+
+    def test_compound_credential_keys_keep_short_value_spans(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "settings.env"
+            path.write_text(
+                "DATABASE_PASSWORD=SecretPass123\nAPI_TOKEN=abcDefghijk12345\n",
+                encoding="utf-8",
+            )
+            findings = SecretScanner().scan(ScanOptions(paths=(path,), workers=1)).findings
+
+        self.assertEqual([item.detector for item in findings], ["credential-assignment"] * 2)
+        self.assertEqual([item.approximate_location for item in findings], [
+            "line 1, columns 19-31", "line 2, columns 11-26",
+        ])
+
+    def test_database_url_placeholder_is_not_high_confidence(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "connections.txt"
+            path.write_text(
+                "postgres://user:password@db.example\n"
+                "postgres://user:MyActualPassword123@db.example\n",
+                encoding="utf-8",
+            )
+            summary = SecretScanner().scan(
+                ScanOptions(paths=(path,), minimum_confidence=Confidence.HIGH, workers=1)
+            )
+
+        self.assertEqual(len(summary.findings), 1)
+        self.assertEqual(summary.findings[0].secret_type, "Database connection password")
+        self.assertEqual(summary.findings[0].line_number, 2)
+
+    def test_high_confidence_requires_more_than_identifier_or_bearer_prose(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "examples.txt"
+            path.write_text(
+                "AKIAIOSFODNN7EXAMPLE\n"
+                "Bearer\nUnrelatedText12345678\n"
+                "Bearer StandaloneValue12345678\n"
+                "Authorization: Bearer ActualTokenValue12345678\n",
+                encoding="utf-8",
+            )
+            scanner = SecretScanner()
+            all_findings = scanner.scan(ScanOptions(paths=(path,), workers=1)).findings
+            high_findings = scanner.scan(ScanOptions(
+                paths=(path,), minimum_confidence=Confidence.HIGH, workers=1,
+            )).findings
+
+        self.assertTrue(any(item.secret_type == "AWS access key ID" for item in all_findings))
+        self.assertEqual([(item.secret_type, item.line_number) for item in high_findings], [
+            ("Bearer token", 5),
+        ])
+
+    def test_many_findings_keep_crlf_line_and_column_locations(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "many.env"
+            path.write_bytes(b"\r\n".join(
+                f"PASSWORD=UniqueValue123{index:03}".encode("ascii") for index in range(80)
+            ) + b"\r\n")
+            findings = SecretScanner().scan(ScanOptions(paths=(path,), workers=1)).findings
+
+        self.assertEqual(len(findings), 80)
+        self.assertEqual(
+            [(item.line_number, item.approximate_location) for item in findings],
+            [(index, f"line {index}, columns 10-26") for index in range(1, 81)],
+        )
+
+    def test_mismatched_private_key_markers_are_not_high_or_maskable(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "keys.txt"
+            path.write_text(
+                "-----BEGIN RSA PRIVATE KEY-----\nYWJjZGVm\n-----END EC PRIVATE KEY-----\n"
+                "-----BEGIN PRIVATE KEY-----\nYWJjZGVm\n-----END PRIVATE KEY-----\n",
+                encoding="utf-8",
+            )
+            findings = SecretScanner().scan(ScanOptions(paths=(path,), workers=1)).findings
+
+        key_findings = [item for item in findings if item.secret_type == "Private key"]
+        self.assertEqual(len(key_findings), 2)
+        self.assertEqual((key_findings[0].confidence, key_findings[0].remediable), (Confidence.MEDIUM, False))
+        self.assertEqual((key_findings[1].confidence, key_findings[1].remediable), (Confidence.HIGH, True))
+
+    def test_broad_match_does_not_hide_separate_high_confidence_tokens(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "tokens.txt"
+            path.write_text(
+                "SECRET=ghp_abcdefghijklmnopqrstuvwxyz0123456789="
+                "AIzaABCDEFGHIJKLMNOPQRSTUVWXYZ012345678\n",
+                encoding="utf-8",
+            )
+            findings = SecretScanner().scan(ScanOptions(paths=(path,), workers=1)).findings
+
+        self.assertEqual([item.secret_type for item in findings], ["GitHub token", "Google API key"])
+        self.assertLess(findings[0].end_offset, findings[1].start_offset)
+
+    def test_google_key_rule_does_not_match_prefix_of_longer_candidate(self) -> None:
+        exact = "AIza" + "A" * 35
+        longer = exact + "-" + "B" * 5
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "tokens.txt"
+            path.write_text(f"{exact}\n{longer}\n", encoding="utf-8")
+            findings = SecretScanner().scan(ScanOptions(paths=(path,), workers=1)).findings
+
+        google_keys = [item for item in findings if item.secret_type == "Google API key"]
+        self.assertEqual([item.line_number for item in google_keys], [1])
+
     def test_same_secret_is_fingerprinted_consistently_within_one_scan(self) -> None:
         token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
         with tempfile.TemporaryDirectory() as temporary:
