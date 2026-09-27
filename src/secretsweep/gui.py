@@ -16,6 +16,7 @@ from .remediation import (
     RemediationError,
     apply_bulk_remediation,
     apply_remediation,
+    masking_unavailable_reason,
     preview_bulk_remediation,
     preview_remediation,
     read_verified_value,
@@ -575,6 +576,9 @@ class SecretSweepWindow(QMainWindow):
         self.minimum_confidence.addItem("Any confidence", Confidence.LOW)
         self.minimum_confidence.addItem("Medium and high", Confidence.MEDIUM)
         self.minimum_confidence.addItem("High only", Confidence.HIGH)
+        self.minimum_confidence.setToolTip(
+            "Confidence ranks pattern evidence, not credential validity. High matches still need review."
+        )
         self.worker_choice = QComboBox()
         self.worker_choice.addItem("Auto (up to 8)", 0)
         self.worker_choice.addItem("Leave 20% CPU headroom", -1)
@@ -757,6 +761,9 @@ class SecretSweepWindow(QMainWindow):
         self.include_hit_check = QCheckBox("Include this hit in bulk mask")
         self.include_hit_check.setToolTip("Select only this hit; the file checkbox selects all hits in the file.")
         self.detail_confidence = QLabel()
+        self.detail_confidence.setToolTip(
+            "Pattern-based confidence is a review aid, not a check that the credential is active."
+        )
         self.detail_path = QLabel()
         self.detail_path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.detail_path.setWordWrap(True)
@@ -767,6 +774,9 @@ class SecretSweepWindow(QMainWindow):
         self.detail_explanation = QLabel()
         self.detail_explanation.setWordWrap(True)
         self.detail_explanation.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.detail_mask_status = QLabel()
+        self.detail_mask_status.setWordWrap(True)
+        self.detail_mask_status.setObjectName("muted")
         self.detail_preview = QLabel()
         self.detail_preview.setObjectName("previewValue")
         self.detail_preview.setWordWrap(True)
@@ -804,6 +814,7 @@ class SecretSweepWindow(QMainWindow):
             self.detail_location,
             self.detail_detector,
             self.detail_explanation,
+            self.detail_mask_status,
             self.detail_preview,
             self.detail_fingerprint,
         ):
@@ -920,13 +931,15 @@ class SecretSweepWindow(QMainWindow):
     def _set_idle_state(self) -> None:
         busy = self._worker is not None and self._worker.isRunning()
         updating = self._update_process.state() != QProcess.ProcessState.NotRunning
+        mask_reason = masking_unavailable_reason(self._selected) if self._selected is not None else None
         self.start_button.setEnabled(not busy and not updating)
         self.pause_button.setEnabled(busy)
         self.cancel_button.setEnabled(busy)
         self.export_button.setEnabled(bool(self._findings))
         self.mask_selected_button.setEnabled(bool(self._checked_hit_ids) and not busy)
         self.check_visible_button.setEnabled(bool(self._row_group_keys) and not busy)
-        self.remediate_button.setEnabled(self._selected is not None and self._selected.remediable and not busy)
+        self.remediate_button.setEnabled(self._selected is not None and mask_reason is None and not busy)
+        self.remediate_button.setToolTip(mask_reason or "Review a verified before/after preview before modifying the file.")
         self.reveal_button.setEnabled(self._selected is not None and not busy)
         self.mask_review_check.setEnabled(self._selected is not None and not busy)
         self.open_terminal_button.setEnabled(self._selected is not None)
@@ -1419,7 +1432,7 @@ class SecretSweepWindow(QMainWindow):
         self.detail_empty.hide()
         self.details_scroll.show()
         self.detail_type.setText(f"{finding.finding_id}  ·  {finding.secret_type}")
-        self.detail_confidence.setText(f"{finding.confidence.value} confidence")
+        self.detail_confidence.setText(f"{finding.confidence.value} pattern confidence · not validity-checked")
         self.detail_confidence.setObjectName(f"confidence{finding.confidence.value}")
         self.detail_confidence.style().unpolish(self.detail_confidence)
         self.detail_confidence.style().polish(self.detail_confidence)
@@ -1429,6 +1442,10 @@ class SecretSweepWindow(QMainWindow):
         )
         self.detail_detector.setText(f"Detector: {finding.detector}  ·  Source: {finding.source}")
         self.detail_explanation.setText(finding.explanation)
+        reason = masking_unavailable_reason(finding)
+        self.detail_mask_status.setText(
+            f"Mask unavailable: {reason}" if reason else "Mask preview available; file will be revalidated."
+        )
         self.detail_preview.setText(finding.masked_preview)
         matching = [item for item in self._findings if item.fingerprint == finding.fingerprint]
         matching_files = len({item.file_path for item in matching})
@@ -1446,6 +1463,7 @@ class SecretSweepWindow(QMainWindow):
         self._clear_unmasked_value()
         self._selected = None
         self._selected_group_key = None
+        self.detail_mask_status.clear()
         previous = self.include_hit_check.blockSignals(True)
         self.include_hit_check.setChecked(False)
         self.include_hit_check.blockSignals(previous)
@@ -1601,6 +1619,22 @@ class SecretSweepWindow(QMainWindow):
             finding for finding in self._findings
             if finding.finding_id in self._checked_hit_ids
         ]
+        blocked = [
+            (finding, reason)
+            for finding in selected
+            if (reason := masking_unavailable_reason(finding)) is not None
+        ]
+        if blocked:
+            examples = "\n".join(
+                f"{finding.finding_id} in {finding.file_path}: {reason}"
+                for finding, reason in blocked[:3]
+            )
+            QMessageBox.warning(
+                self, "Bulk mask refused",
+                f"{len(blocked)} of {len(selected)} selected findings cannot be masked. "
+                f"No files were changed.\n\n{examples}",
+            )
+            return
         try:
             plan = preview_bulk_remediation(selected, scanner)
         except RemediationError as error:
@@ -1617,9 +1651,16 @@ class SecretSweepWindow(QMainWindow):
             f"{preview.file_path} · {preview.finding_id}: {preview.before} → {preview.after}"
             for preview in plan.previews[:3]
         )
+        hidden_count = sum(not self._matches_finding(finding) for finding in selected)
+        hidden_warning = (
+            f"{hidden_count} selected finding{'s' if hidden_count != 1 else ''} "
+            "hidden by current filters; review every selected hit below.\n\n"
+            if hidden_count else ""
+        )
         dialog.setInformativeText(
             "Only the selected values will change. No backups will be created; "
             "SecretSweep cannot undo these edits.\n\n"
+            f"{hidden_warning}"
             f"{examples}\n\n"
             "Expand details to review every masked before/after change."
         )

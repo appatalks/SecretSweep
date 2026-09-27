@@ -28,6 +28,15 @@ class CliTests(unittest.TestCase):
         self.assertNotIn(secret, output)
         self.assertIn("ghp_abcd", report["findings"][0]["masked_preview"])
 
+    def test_scan_with_unreadable_target_returns_operational_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+                status = main(["scan", str(Path(temporary) / "missing"), "--format", "json", "--quiet"])
+
+        self.assertEqual(status, 2)
+        self.assertEqual(json.loads(output.getvalue())["summary"]["errors"], 1)
+
     def test_mask_command_defaults_to_dry_run_and_apply_requires_confirm(self) -> None:
         secret = "SuperSecretPassword123"
         with tempfile.TemporaryDirectory() as temporary:

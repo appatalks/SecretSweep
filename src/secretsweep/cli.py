@@ -232,6 +232,7 @@ def _run_scan(arguments: argparse.Namespace) -> int:
         sys.stdout.write(rendered)
     if summary.errors:
         print(f"Scan completed with {summary.errors} access or read errors.", file=sys.stderr)
+        return 2
     if arguments.fail_on != "none":
         threshold = Confidence[arguments.fail_on.upper()].rank
         if any(item.confidence.rank >= threshold for item in summary.findings):

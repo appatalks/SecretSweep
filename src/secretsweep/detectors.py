@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import Counter
 import math
 import re
@@ -15,21 +16,21 @@ class Detector(Protocol):
 class PrivateKeyDetector:
     name = "private-key-marker"
     _begin = re.compile(
-        r"-----BEGIN (?:(?:RSA|EC|OPENSSH|DSA|ENCRYPTED) )?PRIVATE KEY-----"
+        r"-----BEGIN (?P<label>(?:(?:RSA|EC|OPENSSH|DSA|ENCRYPTED) )?PRIVATE KEY)-----"
     )
     _end = re.compile(
-        r"-----END (?:(?:RSA|EC|OPENSSH|DSA|ENCRYPTED) )?PRIVATE KEY-----"
+        r"-----END (?P<label>(?:(?:RSA|EC|OPENSSH|DSA|ENCRYPTED) )?PRIVATE KEY)-----"
     )
 
     def detect(self, text: str) -> Iterable[Detection]:
         for start_match in self._begin.finditer(text):
             end_match = self._end.search(text, start_match.end())
-            complete = end_match is not None
+            complete = end_match is not None and start_match.group("label") == end_match.group("label")
             yield Detection(
                 start=start_match.start(),
-                end=end_match.end() if end_match else start_match.end(),
+                end=end_match.end() if complete and end_match else start_match.end(),
                 secret_type="Private key",
-                confidence=Confidence.HIGH,
+                confidence=Confidence.HIGH if complete else Confidence.MEDIUM,
                 detector=self.name,
                 explanation=(
                     "Text matches a private-key block marker."
@@ -54,13 +55,13 @@ class KnownTokenDetector:
         (
             "AWS access key ID",
             re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
-            "High",
-            "String matches the format of an AWS access key identifier.",
+            "Medium",
+            "String matches an AWS access key identifier; an ID alone is not a secret access key.",
             8,
         ),
         (
             "Google API key",
-            re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+            re.compile(r"\bAIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])"),
             "High",
             "String matches the format of a Google API key.",
             8,
@@ -109,6 +110,10 @@ class KnownTokenDetector:
 
 class DatabaseUrlDetector:
     name = "database-url"
+    _placeholders = frozenset({
+        "change_me", "changeme", "example", "password", "replace_me",
+        "secret", "test", "your_password",
+    })
     _pattern = re.compile(
         r"\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|amqp)://"
         r"[^:/@\s]+:(?P<password>[^@\s]+)@",
@@ -118,13 +123,17 @@ class DatabaseUrlDetector:
     def detect(self, text: str) -> Iterable[Detection]:
         for match in self._pattern.finditer(text):
             start, end = match.span("password")
+            placeholder = match.group("password").casefold() in self._placeholders
             yield Detection(
                 start=start,
                 end=end,
                 secret_type="Database connection password",
-                confidence=Confidence.HIGH,
+                confidence=Confidence.LOW if placeholder else Confidence.HIGH,
                 detector=self.name,
-                explanation="Password appears in the credential portion of a database URL.",
+                explanation=(
+                    "A placeholder-like password appears in a database URL; review before acting."
+                    if placeholder else "Password appears in the credential portion of a database URL."
+                ),
                 preview_prefix=2,
                 preview_suffix=2,
                 redact_entire=False,
@@ -134,21 +143,35 @@ class DatabaseUrlDetector:
 
 class BearerTokenDetector:
     name = "bearer-token"
+    _placeholder_prefixes = ("example", "sample", "dummy", "placeholder", "changeme", "your_")
     _pattern = re.compile(
-        r"\bBearer\s+(?P<token>[A-Za-z0-9._~+/-]{8,}={0,2})",
+        r"\bBearer[ \t]+(?P<token>[A-Za-z0-9._~+/-]{8,}={0,2})",
         re.IGNORECASE,
     )
+    _authorization = re.compile(r"(?:^|[ \t])Authorization[ \t]*:[ \t]*$", re.IGNORECASE)
 
     def detect(self, text: str) -> Iterable[Detection]:
         for match in self._pattern.finditer(text):
             start, end = match.span("token")
+            placeholder = match.group("token").casefold().startswith(self._placeholder_prefixes)
+            line_start = text.rfind("\n", 0, match.start()) + 1
+            is_header = self._authorization.search(text[line_start : match.start()]) is not None
+            if placeholder:
+                confidence = Confidence.LOW
+                explanation = "A placeholder-like bearer value needs review before acting."
+            elif is_header:
+                confidence = Confidence.HIGH
+                explanation = "A credential-like value appears in an Authorization Bearer header."
+            else:
+                confidence = Confidence.MEDIUM
+                explanation = "A bearer-like value appears without an Authorization header."
             yield Detection(
                 start=start,
                 end=end,
                 secret_type="Bearer token",
-                confidence=Confidence.HIGH,
+                confidence=confidence,
                 detector=self.name,
-                explanation="A credential-like value follows an Authorization Bearer marker.",
+                explanation=explanation,
                 preview_prefix=4,
                 preview_suffix=2,
                 redact_entire=False,
@@ -164,7 +187,7 @@ class CredentialAssignmentDetector:
         r"database[_-]?password|auth(?:orization)?[_-]?token"
     )
     _pattern = re.compile(
-        rf"(?P<key>\b(?:{_key})\b)\s*(?:=|:)\s*(?:"
+        rf"(?P<key>\b(?:[A-Za-z][A-Za-z0-9]*[_-])*(?:{_key})\b)\s*(?:=|:)\s*(?:"
         rf'"(?P<double>[^"\r\n]{{1,512}})"|'
         rf"'(?P<single>[^'\r\n]{{1,512}})'|"
         rf"(?P<plain>[^\s#;,]{{1,512}}))",
@@ -220,7 +243,8 @@ class CredentialAssignmentDetector:
 
 class EntropyDetector:
     name = "high-entropy"
-    _token = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9_+/=-]{20,256}(?![A-Za-z0-9])")
+    _token = re.compile(r"(?<![A-Za-z0-9_+/=-])[A-Za-z0-9_+/=-]{20,256}(?![A-Za-z0-9_+/=-])")
+    _assignment_prefix = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
     _context = re.compile(
         r"(?<![A-Za-z])(?:password|passwd|secret|token|credential|api[_-]?key|"
         r"access[_-]?key|private[_-]?key|authorization|connection[_-]?string|dsn)(?![A-Za-z])",
@@ -244,6 +268,15 @@ class EntropyDetector:
             has_context = self._context.search(content) is not None
             for match in self._token.finditer(content):
                 value = match.group(0)
+                start = match.start()
+                assignment = self._assignment_prefix.match(value)
+                if assignment and value[assignment.end():].strip("="):
+                    if self._non_secret_context.search(assignment.group(0)[:-1]):
+                        continue
+                    start += assignment.end()
+                    value = value[assignment.end():]
+                if len(value) < 20:
+                    continue
                 if value.casefold().split("=", 1)[-1] == "redacted_by_secretsweep":
                     continue
                 entropy = self._entropy(value)
@@ -263,7 +296,7 @@ class EntropyDetector:
                     else "Value has high character entropy and a credential-like shape."
                 )
                 yield Detection(
-                    start=offset + match.start(),
+                    start=offset + start,
                     end=offset + match.end(),
                     secret_type="Credential-like high-entropy value",
                     confidence=confidence,
@@ -278,33 +311,21 @@ class EntropyDetector:
 
 
 def resolve_overlaps(detections: Iterable[Detection]) -> list[Detection]:
-    ordered = sorted(detections, key=lambda item: (item.start, item.end))
-    clusters: list[list[Detection]] = []
-    cluster: list[Detection] = []
-    cluster_end = -1
+    ordered = sorted(
+        detections,
+        key=lambda item: (-item.confidence.rank, -item.priority, item.start - item.end, item.start),
+    )
+    selected: list[Detection] = []
+    starts: list[int] = []
     for detection in ordered:
-        if cluster and detection.start >= cluster_end:
-            clusters.append(cluster)
-            cluster = []
-            cluster_end = -1
-        cluster.append(detection)
-        cluster_end = max(cluster_end, detection.end)
-    if cluster:
-        clusters.append(cluster)
-
-    resolved = []
-    for group in clusters:
-        resolved.append(
-            max(
-                group,
-                key=lambda item: (
-                    item.confidence.rank,
-                    item.priority,
-                    item.end - item.start,
-                ),
-            )
-        )
-    return sorted(resolved, key=lambda item: item.start)
+        index = bisect_left(starts, detection.start)
+        if index and selected[index - 1].end > detection.start:
+            continue
+        if index < len(selected) and selected[index].start < detection.end:
+            continue
+        starts.insert(index, detection.start)
+        selected.insert(index, detection)
+    return selected
 
 
 def masked_preview(value: str, detection: Detection) -> str:
